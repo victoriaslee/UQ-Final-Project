@@ -81,16 +81,20 @@ def year_sample(frame, year, n, seed):
 
 def stratified_year_sample(frame, year, n, seed, strata_cols=("usage", "month")):
     """Sample n rows from one year, stratified by usage and month."""
-    pool = frame[frame["timestamp"].dt.year == year].copy()
-    pool["_strata"] = pool[list(strata_cols)].astype(str).agg("|".join, axis=1)
-    counts = pool["_strata"].value_counts()
-    pool = pool[pool["_strata"].isin(counts[counts >= 2].index)]
-    if len(pool) < n:
-        raise ValueError(f"only {len(pool)} stratified rows available for {year}, need {n}")
-    idx, _ = train_test_split(
-        pool.index, train_size=n, stratify=pool["_strata"], random_state=seed
-    )
-    return pool.loc[idx].drop(columns=["_strata"])
+    cols = list(strata_cols)
+    pool = frame.loc[frame["timestamp"].dt.year == year, cols]
+    # one integer label per usage/month combination, computed for all rows at once (a row-by-row text label
+    # like "Office|7" took minutes on a full year). Labels are numbered in the order of those text labels,
+    # so the rows sampled are the same as with the text version.
+    groups = pool.groupby(cols, sort=True, dropna=False, observed=True)
+    group_id = groups.ngroup().to_numpy()
+    text = np.array(["|".join(map(str, k)) for k in groups.size().index])
+    label = np.argsort(np.argsort(text))[group_id]
+    keep = np.bincount(label)[label] >= 2                       # drop combinations with a single row
+    if keep.sum() < n:
+        raise ValueError(f"only {keep.sum()} stratified rows available for {year}, need {n}")
+    idx, _ = train_test_split(pool.index[keep], train_size=n, stratify=label[keep], random_state=seed)
+    return frame.loc[idx]
 
 
 # ---------------------------------------------------------------------------
