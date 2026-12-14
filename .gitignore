@@ -23,3 +23,6 @@ __pycache__/
 
 # personal notebook, not shared
 code/Sample_Size_Study.ipynb
+
+# local scratch copies: everything inside stays on this computer
+/Scratch Copies/
