@@ -1,7 +1,7 @@
 """Functions shared by Base_Surrogate, Train_Surrogate, Surrogate_Sensitivity, Surrogate_UQ
-and model_improvements.
+and Weighted_LML.
 
-Import them in a notebook with, for example:
+example usage:
     from Helper_Functions import load_data, year_sample, make_kernels, fit_and_score
 
 Contents
@@ -29,9 +29,7 @@ from sklearn.model_selection import train_test_split
 from scipy import stats
 
 
-# ---------------------------------------------------------------------------
-# Data
-# ---------------------------------------------------------------------------
+#data loading
 def load_data(path="../data/processed/electricity_merged.parquet"):
     """Load the merged electricity data and build the GP inputs and target.
 
@@ -80,11 +78,9 @@ def load_data(path="../data/processed/electricity_merged.parquet"):
     df["y"] = df["y"] - df["base"]
     return df, weather_inputs, time_inputs, type_inputs, profile_inputs, features
 
-
 def year_sample(frame, year, n, seed):
     """Plain random sample of n rows from one year (no stratification: this is the base model)."""
     return frame[frame["timestamp"].dt.year == year].sample(n, random_state=seed)
-
 
 def stratified_year_sample(frame, year, n, seed, strata_cols=("usage", "month")):
     """Sample n rows from one year, stratified by usage and month."""
@@ -103,7 +99,6 @@ def stratified_year_sample(frame, year, n, seed, strata_cols=("usage", "month"))
     idx, _ = train_test_split(pool.index[keep], train_size=n, stratify=label[keep], random_state=seed)
     return frame.loc[idx]
 
-
 def importance_year_sample(
     frame,
     year,
@@ -117,8 +112,8 @@ def importance_year_sample(
 ):
     """Importance-weighted sample: favor rows with large ``weight_col`` (high load deviation).
 
-    Defaults are mild (``beta=1``, half stratified) so the GP still sees ordinary loads.
-    Stronger tilt (``beta>=2``, ``mix_uniform`` small) overfits peaks and hurts overall R².
+    We default to a mild (``beta=1.0``, half stratified) so the GP still sees ordinary loads.
+    Stronger tilt (``beta>=2``, ``mix_uniform`` small) overfits peaks.
 
     ``mix_uniform`` fraction is drawn with ``stratified_year_sample``; the remainder is
     importance-weighted with weights ``exp(beta * (weight_col - median))``.
@@ -150,12 +145,9 @@ def importance_year_sample(
     out = pd.concat(parts)
     return out.sample(frac=1.0, random_state=seed)
 
-
-# ---------------------------------------------------------------------------
-# Sensitivity / UQ input maps (8 independent SA dimensions behind the GP features)
-# ---------------------------------------------------------------------------
+# Sensitivity / UQ input maps 
 def sa_inputs_frame(frame, weather_inputs, type_inputs, usage_levels):
-    """Map meter rows to the independent inputs used in Sobol' / IS (d = 8)."""
+    """Map meter rows to the independent inputs used in Sobol' / IS (d = 8)"""
     out = {c: frame[c].to_numpy(dtype=float) for c in weather_inputs}
     out["hour"] = frame["hour"].to_numpy(dtype=float)
     out["weekend"] = frame["weekend"].to_numpy(dtype=float)
@@ -163,16 +155,14 @@ def sa_inputs_frame(frame, weather_inputs, type_inputs, usage_levels):
     out["profile"] = frame["profile"].to_numpy(dtype=float)
     return pd.DataFrame(out)
 
-
 def build_sa_lookup(pool_2016, weather_inputs, type_inputs, usage_levels):
-    """Sorted empirical values per SA input (2016 only) for inverse-CDF sampling."""
+    """Sorted empirical values per SA input (2016) for inverse-CDF sampling"""
     sa = sa_inputs_frame(pool_2016, weather_inputs, type_inputs, usage_levels)
     sorted_vals = {name: np.sort(col.to_numpy()) for name, col in sa.items()}
     return sa.columns.tolist(), sorted_vals
 
-
 def inverse_cdf_from_sorted(U, sorted_vals, sa_names):
-    """Unit cube (n, d) -> SA input arrays via piecewise uniform empirical inverse CDF."""
+    """Unit cube (n, d) -> SA input arrays via piecewise uniform empirical inverse CDF for random selection of new samples"""
     out = {}
     for j, name in enumerate(sa_names):
         vals = sorted_vals[name]
@@ -180,9 +170,8 @@ def inverse_cdf_from_sorted(U, sorted_vals, sa_names):
         out[name] = vals[idx]
     return pd.DataFrame(out)
 
-
 def sa_to_features(F, weather_inputs, features, type_inputs, usage_levels, scaler):
-    """SA inputs -> scaled GP feature matrix (matches Base_Surrogate's scaler)."""
+    """SA inputs -> scaled GP feature matrix (matches Base_Surrogate's scaler)"""
     X = F[weather_inputs].copy()
     X["hour_sin"] = np.sin(2 * np.pi * F["hour"] / 24)
     X["hour_cos"] = np.cos(2 * np.pi * F["hour"] / 24)
@@ -202,7 +191,7 @@ def features_reduced_by_sensitivity(
     sobol_total=None,
     threshold=0.05,
 ):
-    """Return a feature list guided by Sobol' screening (drop wind; keep profile + weather core)."""
+    """Return feature list guided by Sobol' screening (drop wind; keep profile + weather core)."""
     keep_weather = [c for c in weather_inputs if (not drop_wind or c not in ("windSpeed", "windDirection"))]
     if sobol_total is not None:
         keep_weather = [c for c in keep_weather if sobol_total.get(c, 0.0) >= threshold or c in sensitive]
@@ -263,10 +252,7 @@ def bootstrap_is_ci(values, weights, indicator, n_boot=400, alpha=0.05, seed=0):
     lo, hi = np.quantile(est, [alpha / 2, 1 - alpha / 2])
     return float(lo), float(hi)
 
-
-# ---------------------------------------------------------------------------
-# Memory-light kernel tuning
-# ---------------------------------------------------------------------------
+#Kernel tuning
 def lml_and_grad(theta, X, y, kind, jitter=1e-10):
     # LML and gradient of c * k(r) + noise, kind = "rbf" or "matern52"; theta = log([c, length scale(s), noise])
     # one length scale per input (ARD) or a single shared one; the gradient is built one setting at a time
@@ -314,7 +300,6 @@ def lml_and_grad(theta, X, y, kind, jitter=1e-10):
     grad[-1] = 0.5 * noise * np.trace(W)                                  # dK/dlog(noise) = noise * I
     return lml, grad
 
-
 def kernel_kind(kernel):
     # "rbf" / "matern52" for ConstantKernel * (RBF or Matern nu=2.5) + WhiteKernel, else None
     try:
@@ -327,7 +312,6 @@ def kernel_kind(kernel):
     except AttributeError:
         pass
     return None
-
 
 def tune_kernel(kernel, X, y, n_restarts=3, seed=0):
     # maximize the LML like GaussianProcessRegressor(normalize_y=True, n_restarts_optimizer=n_restarts, random_state=seed)
@@ -346,19 +330,19 @@ def tune_kernel(kernel, X, y, n_restarts=3, seed=0):
                    key=lambda res: res.fun)
     return kernel.clone_with_theta(best_run.x)
 
-
-# ---------------------------------------------------------------------------
-# Weighted log marginal likelihood (heteroscedastic noise σ² / w_i)
-# ---------------------------------------------------------------------------
-def peak_weights(y, beta=1.0):
+# Weighted-LML GP
+def peak_weights(y, beta=0.5, cap_ratio=3.0):
     """Positive weights that mildly emphasize high ``y`` (mean weight = 1).
 
-    ``w_i ∝ exp(beta * (y_i - median(y)))``. Larger ``beta`` trusts peak rows more
-    (smaller effective noise). Keep ``beta`` modest (≈0.5–1) so overall fit is not wrecked.
+    ``w_i ∝ exp(beta * (y_i - median(y)))``, then clipped to
+    ``[1/cap_ratio, cap_ratio]`` so a few peaks cannot dominate the LML.
+    Use small ``beta`` (0.25–1) and ``cap_ratio`` around 2–3; larger values
+    often hurt overall R² on this pooled GP.
     """
     y = np.asarray(y, dtype=float)
     w = np.exp(beta * (y - np.median(y)))
-    w = np.clip(w, 1e-6, None)
+    lo, hi = 1.0 / cap_ratio, float(cap_ratio)
+    w = np.clip(w, lo, hi)
     return w / w.mean()
 
 
@@ -448,10 +432,8 @@ def fit_weighted_gp(kernel, X, y, w, n_restarts=3, seed=0):
     gp.weights_ = np.asarray(w, dtype=float)
     return gp, tuned
 
+# Kernel scoring, tuning, + fitting
 
-# ---------------------------------------------------------------------------
-# Kernels, scoring, tuning + fitting
-# ---------------------------------------------------------------------------
 # RBF (shared length scale), RBF + ARD, and Matérn 5/2 + ARD
 # each tuned by maximizing the log marginal likelihood. Prints RMSE, R², coverage and LML.
 def make_kernels(d): #initial guess
@@ -461,7 +443,6 @@ def make_kernels(d): #initial guess
         "Matern 5/2 + ARD":   ConstantKernel() * Matern(length_scale=[1.0] * d, nu=2.5) + WhiteKernel(),
     }
 
-
 def gp_scores(y, mean, std):
     """Grade predictions: RMSE, R2, 95% coverage (want about 0.95) and mean 95% interval width."""
     err = y - mean
@@ -469,7 +450,6 @@ def gp_scores(y, mean, std):
             "R2": 1 - np.sum(err ** 2) / np.sum((y - y.mean()) ** 2),
             "95% coverage": np.mean(np.abs(err) <= 1.96 * std),
             "mean 95% width": np.mean(2 * 1.96 * std)}
-
 
 def tail_scores(y, mean, std, quantile=0.9):
     """Scores on the top ``quantile`` fraction of ``y`` (high-load rows)."""
@@ -479,7 +459,6 @@ def tail_scores(y, mean, std, quantile=0.9):
         return {}
     return gp_scores(y[mask], mean[mask], std[mask])
 
-
 def eval_report(gp, X_test, y_test, label="model", quantile=0.9):
     """Overall + top-decile scores in one row (for side-by-side model tables)."""
     mean, std = gp.predict(X_test, return_std=True)
@@ -488,7 +467,6 @@ def eval_report(gp, X_test, y_test, label="model", quantile=0.9):
     row = {"model": label, **s_all}
     row.update({f"tail {k}": v for k, v in s_tail.items()})
     return row
-
 
 #gp.fit finds the optimal hyperparameters and makes an initial guess, as well as the noise value in WhiteKernel()
 # minimize the hyperparameter log marginal likelihood (LML) to find the best kernel parameters in gp.fit(). The LML is a measure of how well the model fits the data, with higher values indicating a better fit.
